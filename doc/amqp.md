@@ -42,6 +42,15 @@ that the message was accepted for sending, and **messages can be lost** - if
 the broker is down, hung, or does not take the data in time, they are dropped
 with a `WARNING` and the transaction is not affected.
 
+Every message sent by `amqp.publish` carries the header `x-pg-commit-lsn`: the
+WAL position of the end of the commit record of its transaction, as a signed
+64-bit integer (`'0/0'::pg_lsn + value` in SQL). All messages of one
+transaction have the same value and arrive in the order they were published;
+a receiver can use the value to put messages of different sessions in commit
+order. A transaction that changed nothing has no commit record, so its
+messages have no such header, and neither have those of
+`amqp.autonomous_publish`.
+
     amqp.connect_timeout = 1s    # longest wait for each step of connecting
     amqp.send_timeout    = 1s    # longest time spent writing the messages of one transaction
     amqp.retry_pause     = 5s    # after a failure the broker is not tried again for this long

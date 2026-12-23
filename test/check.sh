@@ -66,6 +66,40 @@ has "reply_to is passed" "$props" 'reply_to: "reply-q"'
 has "correlation_id is passed" "$props" 'correlation_id: "corr-1"'
 
 # ---------------------------------------------------------------------------
+section "commit LSN in the header x-pg-commit-lsn"
+# lsns N - значение заголовка у каждого из N первых сообщений очереди через пробел,
+# "-" если заголовка нет. Сообщения забираются по одному: так таблицу rabbitmqadmin не
+# надо разбирать по строкам.
+lsns() {
+    local i v out=""
+    for i in $(seq 1 "$1"); do
+        v=$(mq rabbitmqadmin get messages --queue q --count 1 2>/dev/null | grep -oE '"x-pg-commit-lsn":[0-9]+' | cut -d: -f2)
+        out="$out ${v:--}"
+    done
+    echo "${out# }"
+}
+wal() { sql -c "select (pg_current_wal_lsn() - '0/0')::bigint"; }
+s "create table lsn_test (i int);"
+l0=$(wal)
+s "begin;
+   insert into lsn_test values (1);
+   select amqp.publish('amq.direct', 'k', 'm:first');
+   select amqp.publish('amq.direct', 'k', 'm:second', 2, 'text/plain');
+   commit;"
+l1=$(wal)
+s "insert into lsn_test select amqp.publish('amq.direct', 'k', 'm:third')::int;"
+l2=$(wal)
+s "select amqp.publish('amq.direct', 'k', 'm:no_changes');"
+s "begin; insert into lsn_test values (2); select amqp.autonomous_publish('amq.direct', 'k', 'm:autonomous'); commit;"
+wait_queue q 5 >/dev/null
+read -r a b c d e <<< "$(lsns 5)"
+eq "both messages of one transaction carry the same LSN" "$a" "$b"
+if [ "$a" -gt "$l0" ] 2>/dev/null && [ "$a" -le "$l1" ]; then ok "it is the WAL position of that commit ($l0 < $a <= $l1)"; else bad "it is the WAL position of that commit" "$l0 < [$a] <= $l1"; fi
+if [ "$c" -gt "$l1" ] 2>/dev/null && [ "$c" -le "$l2" ]; then ok "the next commit has a greater one ($l1 < $c <= $l2)"; else bad "the next commit has a greater one" "$l1 < [$c] <= $l2"; fi
+eq "a transaction that changed nothing has no LSN" "$d" "-"
+eq "autonomous_publish has no LSN" "$e" "-"
+
+# ---------------------------------------------------------------------------
 section "exchange_declare, a missing exchange, disconnect"
 s "select amqp.exchange_declare('pgx', 'direct', false, true);"
 eq "exchange_declare returns true" "$S_OUT" t

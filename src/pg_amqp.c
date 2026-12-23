@@ -69,6 +69,7 @@
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "portability/instr_time.h"
 #include "port/atomics.h"
 #include "storage/ipc.h"
@@ -94,6 +95,14 @@ Datum pg_amqp_stats(PG_FUNCTION_ARGS);
 
 /* The one channel everything is sent on. */
 #define AMQP_CHANNEL 1
+
+/*
+ * Header that carries the commit LSN of the transaction that published the
+ * message: the end of its commit record, as a signed 64-bit integer (in SQL:
+ * '0/0'::pg_lsn + value). Commits are written to the WAL in this order, so a
+ * receiver can put messages of different sessions back in commit order.
+ */
+#define AMQP_LSN_HEADER "x-pg-commit-lsn"
 
 /* Settings (amqp.*): the broker. */
 static char *amqp_host = NULL;
@@ -177,6 +186,8 @@ static int nmsgs = 0;
 static int maxmsgs = 0;
 static Size msgbytes = 0;
 static bool limit_warned = false;
+/* XactLastCommitEnd as it was just before the commit that is running. */
+static XLogRecPtr lsn_before_commit = InvalidXLogRecPtr;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -517,11 +528,29 @@ local_amqp_ensure_ready(struct brokerstate *bs) {
 
 /*
  * Write one message. "start" is when sending began; everything sent since then
- * shares one amqp.send_timeout. Returns false with bs->reason set.
+ * shares one amqp.send_timeout. A valid "lsn" is added as the header
+ * AMQP_LSN_HEADER. Returns false with bs->reason set.
  */
 static bool
-local_amqp_send(struct brokerstate *bs, struct pending *m, instr_time start) {
+local_amqp_send(struct brokerstate *bs, struct pending *m, instr_time start, XLogRecPtr lsn) {
+  const amqp_basic_properties_t *props = m->props;
+  amqp_basic_properties_t with_lsn;
+  amqp_table_entry_t header;
   int rc;
+
+  if(lsn != InvalidXLogRecPtr) {
+    if(m->props)
+      with_lsn = *m->props;
+    else
+      memset(&with_lsn, 0, sizeof(with_lsn));
+    header.key = amqp_cstring_bytes(AMQP_LSN_HEADER);
+    header.value.kind = AMQP_FIELD_KIND_I64;
+    header.value.value.i64 = (int64_t) lsn;
+    with_lsn.headers.num_entries = 1;
+    with_lsn.headers.entries = &header;
+    with_lsn._flags |= AMQP_BASIC_HEADERS_FLAG;
+    props = &with_lsn;
+  }
   for(;;) {
     struct pollfd p;
     double left = amqp_send_timeout - local_amqp_elapsed_ms(start);
@@ -545,7 +574,7 @@ local_amqp_send(struct brokerstate *bs, struct pending *m, instr_time start) {
     break;
   }
   rc = amqp_basic_publish(bs->conn, AMQP_CHANNEL, m->exchange, m->routing_key,
-                          0, 0, m->props, m->body);
+                          0, 0, props, m->body);
   if(rc != AMQP_STATUS_OK) {
     snprintf(bs->reason, sizeof(bs->reason), "send failed: %s", amqp_error_string2(rc));
     return false;
@@ -586,7 +615,15 @@ static void
 local_amqp_flush(void) {
   struct brokerstate *bs = &the_broker;
   instr_time start;
+  XLogRecPtr lsn;
   int sent = 0;
+
+  /*
+   * The end of this transaction's commit record. A transaction that changed
+   * nothing has no commit record and leaves XactLastCommitEnd as the previous
+   * one set it; such a transaction gets no header.
+   */
+  lsn = XactLastCommitEnd != lsn_before_commit ? XactLastCommitEnd : InvalidXLogRecPtr;
 
   local_amqp_apply_config(bs);
   if(local_amqp_is_paused(bs)) {
@@ -598,7 +635,7 @@ local_amqp_flush(void) {
   if(local_amqp_ensure_ready(bs)) {
     INSTR_TIME_SET_CURRENT(start);
     for(sent = 0; sent < nmsgs; sent++) {
-      if(!local_amqp_send(bs, &msgs[sent], start)) {
+      if(!local_amqp_send(bs, &msgs[sent], start, lsn)) {
         local_amqp_fail(bs);
         break;
       }
@@ -629,8 +666,12 @@ amqp_xact_callback(XactEvent event, void *arg) {
     case XACT_EVENT_PARALLEL_COMMIT:
     case XACT_EVENT_PARALLEL_ABORT:
       break;
+    case XACT_EVENT_PRE_COMMIT:
+      /* the transaction can still fail; only note where the WAL stood */
+      lsn_before_commit = XactLastCommitEnd;
+      return;
     default:
-      /* pre-commit and pre-prepare: the transaction can still fail */
+      /* pre-prepare, pre-commit of a parallel worker */
       return;
   }
   local_amqp_reset_buffer();
@@ -808,7 +849,7 @@ pg_amqp_autonomous_publish(PG_FUNCTION_ARGS) {
   local_amqp_message(fcinfo, NULL, &m, &props);
   if(local_amqp_ensure_ready(bs)) {
     INSTR_TIME_SET_CURRENT(start);
-    if(local_amqp_send(bs, &m, start)) {
+    if(local_amqp_send(bs, &m, start, InvalidXLogRecPtr)) {
       amqp_maybe_release_buffers(bs->conn);
       local_amqp_count_sent(1);
       PG_RETURN_BOOL(true);

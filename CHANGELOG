@@ -1,4 +1,5 @@
 0.5.0
+-- Messages sent by amqp.publish carry the header x-pg-commit-lsn: the end of the commit record of the transaction that published them, as a 64-bit integer. Absent when the transaction changed nothing, and for amqp.autonomous_publish.
 -- amqp.stats(): server-wide counters of sent and dropped messages and of failures, for monitoring (doc/monitoring.md). Needs shared_preload_libraries.
 -- Tests: test/check.sh (behaviour, outages, settings, update) and test/load.sh (50 sessions against a broker with the cluster's limits).
 -- The broker is described by server settings instead of the table amqp.broker: amqp.host, amqp.port, amqp.vhost, amqp.username, amqp.password_file (or amqp.password). They can be set in postgresql.conf, with ALTER SYSTEM or with ALTER DATABASE ... SET, by a superuser only. The table is dropped by the update. There is one broker: the broker_id parameter of all functions and the failover over several hosts are gone.

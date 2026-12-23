@@ -113,6 +113,15 @@ are dropped with a `WARNING` and the transaction itself is not affected.
 `amqp.autonomous_publish` writes the message immediately, inside the
 transaction, whatever happens to the transaction later.
 
+Every message sent by `amqp.publish` carries the header `x-pg-commit-lsn`: the
+WAL position of the end of the commit record of its transaction, as a signed
+64-bit integer (`'0/0'::pg_lsn + value` in SQL). All messages of one
+transaction have the same value and arrive in the order they were published;
+a receiver can use the value to put messages of different sessions in commit
+order. A transaction that changed nothing has no commit record, so its
+messages have no such header, and neither have those of
+`amqp.autonomous_publish`.
+
 Limits
 ------
 
