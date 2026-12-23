@@ -4,7 +4,14 @@ pg_amqp
 The pg_amqp package provides the ability for postgres statements to directly
 publish messages to an [AMQP](http://www.amqp.org/) broker.
 
-All bug reports, feature requests and general questions can be directed to the Issues section on Github. - http://github.com/omniti-labs/pg_amqp
+This is a fork of [omniti-labs/pg_amqp](http://github.com/omniti-labs/pg_amqp)
+0.4.2, reworked for our own use; `TODO.md` (in Russian) says why and what is
+left.
+
+**Status: not running on the cluster yet.** The extension is not installed in
+any database: the image has not been published and nothing in the
+`infrastructure` repository refers to it. It has only been exercised on the
+test stand (`test/check.sh`, `test/load.sh`).
 
 
 Building
