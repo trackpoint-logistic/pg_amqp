@@ -1,4 +1,7 @@
-0.4.3
+0.5.0
+-- amqp.stats(): server-wide counters of sent and dropped messages and of failures, for monitoring (doc/monitoring.md). Needs shared_preload_libraries.
+-- Tests: test/check.sh (behaviour, outages, settings, update) and test/load.sh (50 sessions against a broker with the cluster's limits).
+-- The broker is described by server settings instead of the table amqp.broker: amqp.host, amqp.port, amqp.vhost, amqp.username, amqp.password_file (or amqp.password). They can be set in postgresql.conf, with ALTER SYSTEM or with ALTER DATABASE ... SET, by a superuser only. The table is dropped by the update. There is one broker: the broker_id parameter of all functions and the failover over several hosts are gone.
 -- amqp.publish keeps messages in memory and writes them to the broker after the PostgreSQL commit. No network in the transaction, no AMQP transactions, nothing awaited from the broker. A message that cannot be written in time is dropped with a WARNING.
 -- Rollback to a savepoint (and a plpgsql block that ends in its EXCEPTION clause) discards the messages published inside it.
 -- After a failure the broker is not tried again for amqp.retry_pause. New settings: amqp.connect_timeout, amqp.send_timeout, amqp.retry_pause, amqp.buffer_limit.

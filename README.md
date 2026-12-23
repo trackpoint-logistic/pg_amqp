@@ -80,12 +80,27 @@ To update to the latest version, run the following command after running "make i
 Basic Usage
 -----------
 
-Insert AMQP broker information (host/port/user/pass) into the
-`amqp.broker` table.
+The broker is described by server settings, not by a table. There is one
+broker per database:
+
+    amqp.host          = 'rabbitmq.example.com'   # empty (default): no broker, messages are dropped
+    amqp.port          = 5672
+    amqp.vhost         = '/'
+    amqp.username      = 'guest'
+    amqp.password_file = '/path/to/file'          # the first line of the file is the password
+
+They can be set in `postgresql.conf`, with `ALTER SYSTEM`, or per database or
+role with `ALTER DATABASE ... SET` / `ALTER ROLE ... SET`, by a superuser only:
+an ordinary user cannot send the messages elsewhere, and cannot see the two
+password settings. The file must be readable by the PostgreSQL server; it is
+read at every connect, so a changed password needs no reload. For setups
+without a file there is `amqp.password`; do not use it with `ALTER DATABASE` or
+`ALTER ROLE`, whose settings every user can read in `pg_db_role_setting`.
+A changed setting takes effect at the next message.
 
 A process starts and connects to PostgreSQL and runs:
 
-    SELECT amqp.publish(broker_id, 'amqp.direct', 'foo', 'message');
+    SELECT amqp.publish('amq.direct', 'foo', 'message');
 
 `amqp.publish` does not talk to the broker when it is called. The message is
 kept in memory and written to the broker after the PostgreSQL transaction has
@@ -98,8 +113,8 @@ are dropped with a `WARNING` and the transaction itself is not affected.
 `amqp.autonomous_publish` writes the message immediately, inside the
 transaction, whatever happens to the transaction later.
 
-Settings
---------
+Limits
+------
 
     amqp.connect_timeout = 1s    # longest wait for each step of connecting (TCP connect, login, channel open)
     amqp.send_timeout    = 1s    # longest time spent writing the messages of one transaction
@@ -110,11 +125,38 @@ Messages published while the broker is not being tried, or beyond
 `amqp.buffer_limit`, are dropped. `PREPARE TRANSACTION` drops the messages of
 the transaction.
 
-Upon process termination, all broker connections will be torn down.
-If there is a need to disconnect from a specific broker, one can call:
+The connection to the broker belongs to the PostgreSQL session and is closed
+when the session ends. To close it earlier:
 
-    select amqp.disconnect(broker_id);
+    select amqp.disconnect();
 
-which will disconnect from the broker if it is connected and do nothing
-if it is already disconnected.
+It is opened again by the next message.
+
+Monitoring
+----------
+
+    SELECT * FROM amqp.stats();   -- messages_sent, messages_dropped, failures, last_failure
+
+Counters of the whole server since it started; they need the library in
+`shared_preload_libraries`. What to alert on, an example for CloudNativePG and
+the lines the extension writes to the server log are in `doc/monitoring.md`.
+
+Tests
+-----
+
+Everything runs in Docker (PostgreSQL from the image the cluster runs and
+RabbitMQ 4.4); nothing is needed on the host but Docker and bash.
+
+    bash test/check.sh    # behaviour, broker outages, settings, update from 0.4.2; ~2 min
+    bash test/load.sh     # 50 sessions writing through a trigger, broker restarted and frozen; ~3 min
+    python3 test/tcp_user_timeout.py   # does this kernel break a connection nobody reads from
+
+Kubernetes
+----------
+
+`docker/Dockerfile` builds an image with nothing but the extension's files, for
+a CloudNativePG image volume (`postgresql.extensions`), in the same way as
+pg_jwt. The workflow `build image` (started by hand) pushes it to
+`ghcr.io/<owner>/pg-amqp`. The library is built for one PostgreSQL major
+version and one Debian release, both named in the tag (`0.5.0-pg18-bullseye`).
 

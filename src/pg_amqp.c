@@ -50,27 +50,34 @@
  *
  * No error may be raised in the commit callback (the transaction is already
  * committed), so everything there reports with WARNING/LOG and nothing there
- * reads the database: the broker addresses are read from amqp.broker when a
- * message is published and kept in backend memory.
+ * reads the database. The broker is described by settings (amqp.host and the
+ * rest), not by a table; there is one broker.
  */
 
 #include "postgres.h"
 
+#include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
 #include "fmgr.h"
+#include "funcapi.h"
 #include "miscadmin.h"
 #include "access/xact.h"
-#include "executor/spi.h"
 #include "portability/instr_time.h"
+#include "port/atomics.h"
 #include "storage/ipc.h"
+#include "storage/lwlock.h"
+#include "storage/shmem.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
+#include "utils/timestamp.h"
 
 #include <rabbitmq-c/amqp.h>
 #include <rabbitmq-c/tcp_socket.h>
@@ -83,53 +90,79 @@ Datum pg_amqp_exchange_declare(PG_FUNCTION_ARGS);
 Datum pg_amqp_publish(PG_FUNCTION_ARGS);
 Datum pg_amqp_autonomous_publish(PG_FUNCTION_ARGS);
 Datum pg_amqp_disconnect(PG_FUNCTION_ARGS);
+Datum pg_amqp_stats(PG_FUNCTION_ARGS);
 
 /* The one channel everything is sent on. */
 #define AMQP_CHANNEL 1
 
-/* Settings (amqp.*), all but the last in milliseconds. */
+/* Settings (amqp.*): the broker. */
+static char *amqp_host = NULL;
+static int amqp_port = 5672;
+static char *amqp_vhost = NULL;
+static char *amqp_username = NULL;
+static char *amqp_password = NULL;
+static char *amqp_password_file = NULL;
+/* Settings (amqp.*): limits, all but the last in milliseconds. */
 static int amqp_connect_timeout = 1000;
 static int amqp_send_timeout = 1000;
 static int amqp_retry_pause = 5000;
 static int amqp_buffer_limit = 65536; /* kB */
 
-struct brokerhost {
-  char *host;
-  int port;
-  char *vhost;
-  char *user;
-  char *pass;
-};
+/* A broker setting was changed: the connection, if any, is to the old broker. */
+static bool config_changed = false;
+/* "amqp.host is not set" was already reported in this backend. */
+static bool nohost_warned = false;
 
+/* The broker and this backend's connection to it. */
 struct brokerstate {
-  int broker_id;
   amqp_connection_state_t conn;
-  /* rows of amqp.broker for this broker_id, in hostcxt */
-  MemoryContext hostcxt;
-  struct brokerhost *hosts;
-  int nhosts;
-  int idx;                /* host tried last */
-  uint64 loaded_serial;   /* value of xact_serial when the rows were read */
   /* after a failure the broker is not tried again until the pause is over */
   bool paused;
   instr_time paused_at;
   bool blocked;           /* broker sent connection.blocked (resource alarm) */
   uint64 pause_dropped;   /* messages dropped without a WARNING of their own */
   char reason[300];       /* why the last attempt failed */
-  /* state of the flush that is running */
-  bool checked;
-  bool usable;
-  bool failed;
-  instr_time send_start;
-  uint64 flush_dropped;
-  struct brokerstate *next;
+  bool failed;            /* the attempt that is running has failed */
 };
 
-static struct brokerstate *HEAD_BS = NULL;
+static struct brokerstate the_broker;
+
+/*
+ * Counters for the whole server, in shared memory, read with amqp.stats().
+ * They exist only if the library is in shared_preload_libraries; without it
+ * "stats" stays NULL and nothing is counted. Zeroed when the server restarts.
+ */
+struct amqp_stats {
+  pg_atomic_uint64 sent;         /* messages written to the broker */
+  pg_atomic_uint64 dropped;      /* messages given up on, for any reason */
+  pg_atomic_uint64 failures;     /* failed attempts (each starts a pause) */
+  pg_atomic_uint64 last_failure; /* TimestampTz of the latest one, 0: none */
+};
+
+static struct amqp_stats *stats = NULL;
+static shmem_request_hook_type prev_shmem_request_hook = NULL;
+static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+
+static void
+local_amqp_count_sent(uint64 n) {
+  if(stats && n) pg_atomic_fetch_add_u64(&stats->sent, n);
+}
+
+static void
+local_amqp_count_dropped(uint64 n) {
+  if(stats && n) pg_atomic_fetch_add_u64(&stats->dropped, n);
+}
+
+static void
+local_amqp_count_failure(void) {
+  if(stats) {
+    pg_atomic_fetch_add_u64(&stats->failures, 1);
+    pg_atomic_write_u64(&stats->last_failure, (uint64) GetCurrentTimestamp());
+  }
+}
 
 /* A message waiting for the end of the transaction. */
 struct pending {
-  int broker_id;
   SubTransactionId subid;
   amqp_bytes_t exchange;
   amqp_bytes_t routing_key;
@@ -144,8 +177,6 @@ static int nmsgs = 0;
 static int maxmsgs = 0;
 static Size msgbytes = 0;
 static bool limit_warned = false;
-/* Counts transactions; tells whether amqp.broker was already read in this one. */
-static uint64 xact_serial = 1;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -192,34 +223,26 @@ local_amqp_reply_text(amqp_rpc_reply_t reply, char *buf, size_t len) {
   }
 }
 
-static struct brokerstate *
-local_amqp_find_bs(int broker_id) {
-  struct brokerstate *bs;
-  for(bs = HEAD_BS; bs; bs = bs->next) {
-    if(bs->broker_id == broker_id) return bs;
-  }
-  return NULL;
-}
-
 static void local_amqp_drop(struct brokerstate *bs, bool polite);
 
 /*
- * The backend is exiting. Say goodbye to the brokers instead of just closing
- * the sockets: the broker answers connection.close only after it has handled
+ * The backend is exiting. Say goodbye to the broker instead of just closing
+ * the socket: the broker answers connection.close only after it has handled
  * everything sent before it, while messages still on their way through a
  * connection that simply drops are thrown away.
  */
 static void
 amqp_on_exit(int code, Datum arg) {
-  struct brokerstate *bs;
-  for(bs = HEAD_BS; bs; bs = bs->next) local_amqp_drop(bs, true);
+  local_amqp_drop(&the_broker, true);
 }
 
-static struct brokerstate *
-local_amqp_get_a_bs(int broker_id) {
+/*
+ * Called by every SQL function. Returns false, after one WARNING per backend,
+ * if no broker is configured.
+ */
+static bool
+local_amqp_configured(void) {
   static bool exit_registered = false;
-  struct brokerstate *bs = local_amqp_find_bs(broker_id);
-  if(bs) return bs;
   /*
    * Registered here and not in _PG_init: with shared_preload_libraries
    * _PG_init runs in the postmaster, and a backend starts with an empty list
@@ -229,13 +252,13 @@ local_amqp_get_a_bs(int broker_id) {
     on_proc_exit(amqp_on_exit, 0);
     exit_registered = true;
   }
-  bs = MemoryContextAllocZero(TopMemoryContext, sizeof(*bs));
-  bs->broker_id = broker_id;
-  bs->hostcxt = AllocSetContextCreate(TopMemoryContext, "pg_amqp broker",
-                                      ALLOCSET_SMALL_SIZES);
-  bs->next = HEAD_BS;
-  HEAD_BS = bs;
-  return bs;
+  if(amqp_host && amqp_host[0]) return true;
+  if(!nohost_warned) {
+    elog(WARNING, "amqp: amqp.host is not set, messages are dropped");
+    nohost_warned = true;
+  }
+  local_amqp_count_dropped(1);
+  return false;
 }
 
 /* ------------------------------------------------------------- connection */
@@ -259,6 +282,7 @@ static void
 local_amqp_pause(struct brokerstate *bs) {
   bs->paused = true;
   INSTR_TIME_SET_CURRENT(bs->paused_at);
+  local_amqp_count_failure();
 }
 
 /* Record a failure (the reason is already in bs->reason). */
@@ -267,7 +291,6 @@ local_amqp_fail(struct brokerstate *bs) {
   local_amqp_drop(bs, false);
   local_amqp_pause(bs);
   bs->failed = true;
-  bs->usable = false;
 }
 
 static bool
@@ -278,147 +301,116 @@ local_amqp_is_paused(struct brokerstate *bs) {
 }
 
 /*
- * Read the rows of amqp.broker for this broker. Runs inside a transaction (it
- * is called when a message is published), at most once per transaction and
- * only while there is no connection. Returns false if there are no rows.
+ * The password: the first line of amqp.password_file if that is set, otherwise
+ * amqp.password. Returns false with "reason" set if the file cannot be read.
+ * Plain system calls: this runs in the commit callback.
  */
 static bool
-local_amqp_load_hosts(struct brokerstate *bs) {
-  char sql[256];
-  int i;
-  if(bs->conn) return true;
-  if(bs->loaded_serial == xact_serial) return bs->nhosts > 0;
-
-  MemoryContextReset(bs->hostcxt);
-  bs->hosts = NULL;
-  bs->nhosts = 0;
-  bs->loaded_serial = xact_serial;
-
-  if(SPI_connect() != SPI_OK_CONNECT) {
-    elog(WARNING, "amqp broker lookup query failed");
+local_amqp_password(char *buf, size_t len, char *reason, size_t reasonlen) {
+  int fd;
+  ssize_t n;
+  if(!amqp_password_file || !amqp_password_file[0]) {
+    snprintf(buf, len, "%s", amqp_password ? amqp_password : "");
+    return true;
+  }
+  fd = open(amqp_password_file, O_RDONLY | O_CLOEXEC);
+  if(fd < 0) {
+    snprintf(reason, reasonlen, "cannot open amqp.password_file \"%s\": %s",
+             amqp_password_file, strerror(errno));
     return false;
   }
-  snprintf(sql, sizeof(sql), "SELECT host, port, vhost, username, password "
-                             "  FROM amqp.broker "
-                             " WHERE broker_id = %d "
-                             " ORDER BY host DESC, port", bs->broker_id);
-  if(SPI_execute(sql, true, 100) == SPI_OK_SELECT && SPI_processed > 0) {
-    int n = (int) SPI_processed;
-    TupleDesc desc = SPI_tuptable->tupdesc;
-    bs->hosts = MemoryContextAllocZero(bs->hostcxt, n * sizeof(struct brokerhost));
-    for(i = 0; i < n; i++) {
-      HeapTuple row = SPI_tuptable->vals[i];
-      struct brokerhost *h = &bs->hosts[i];
-      char *host, *vhost, *user, *pass;
-      Datum port_datum;
-      bool is_null;
-      host = SPI_getvalue(row, desc, 1);
-      vhost = SPI_getvalue(row, desc, 3);
-      user = SPI_getvalue(row, desc, 4);
-      pass = SPI_getvalue(row, desc, 5);
-      port_datum = SPI_getbinval(row, desc, 2, &is_null);
-      h->host = MemoryContextStrdup(bs->hostcxt, host ? host : "localhost");
-      h->port = is_null ? 5672 : DatumGetInt32(port_datum);
-      h->vhost = MemoryContextStrdup(bs->hostcxt, vhost ? vhost : "/");
-      h->user = MemoryContextStrdup(bs->hostcxt, user ? user : "guest");
-      h->pass = MemoryContextStrdup(bs->hostcxt, pass ? pass : "guest");
-    }
-    bs->nhosts = n;
-    if(bs->idx >= n) bs->idx = 0;
+  n = read(fd, buf, len - 1);
+  if(n < 0) {
+    snprintf(reason, reasonlen, "cannot read amqp.password_file \"%s\": %s",
+             amqp_password_file, strerror(errno));
+    close(fd);
+    return false;
   }
-  SPI_finish();
-  if(bs->nhosts == 0) elog(WARNING, "amqp can't find broker %d", bs->broker_id);
-  return bs->nhosts > 0;
+  close(fd);
+  buf[n] = '\0';
+  buf[strcspn(buf, "\r\n")] = '\0';
+  return true;
 }
 
 /*
- * Connect to the broker: every host once, starting after the one tried last.
- * Each step (TCP connect, login, channel.open) waits at most
- * amqp.connect_timeout. On failure bs->reason says why the last host failed.
- * Does not use the database.
+ * Connect to the broker named by the settings. Each step (TCP connect, login,
+ * channel.open) waits at most amqp.connect_timeout. On failure bs->reason says
+ * why. Does not use the database.
  */
 static bool
 local_amqp_connect(struct brokerstate *bs) {
   struct timeval tv = local_amqp_timeval(amqp_connect_timeout);
-  int tries;
-  if(bs->nhosts == 0) {
-    snprintf(bs->reason, sizeof(bs->reason), "no hosts in amqp.broker");
+  amqp_socket_t *sock;
+  amqp_rpc_reply_t reply;
+  amqp_table_entry_t capability, property;
+  amqp_table_t properties;
+  char password[512];
+  char text[200];
+  int rc;
+
+  if(!local_amqp_password(password, sizeof(password), bs->reason, sizeof(bs->reason)))
+    return false;
+
+  bs->conn = amqp_new_connection();
+  if(!bs->conn) {
+    snprintf(bs->reason, sizeof(bs->reason), "out of memory");
     return false;
   }
-  for(tries = 0; tries < bs->nhosts; tries++) {
-    struct brokerhost *h;
-    amqp_socket_t *sock;
-    amqp_rpc_reply_t reply;
-    amqp_table_entry_t capability, property;
-    amqp_table_t properties;
-    char text[200];
-    int rc;
-
-    bs->idx = (bs->idx + 1) % bs->nhosts;
-    h = &bs->hosts[bs->idx];
-
-    bs->conn = amqp_new_connection();
-    if(!bs->conn) {
-      snprintf(bs->reason, sizeof(bs->reason), "out of memory");
-      return false;
-    }
-    /* the socket belongs to the connection and is freed with it */
-    sock = amqp_tcp_socket_new(bs->conn);
-    if(!sock) {
-      snprintf(bs->reason, sizeof(bs->reason), "out of memory");
-      local_amqp_drop(bs, false);
-      return false;
-    }
-    rc = amqp_socket_open_noblock(sock, h->host, h->port, &tv);
-    if(rc != AMQP_STATUS_OK) {
-      snprintf(bs->reason, sizeof(bs->reason), "%s:%d: connect failed: %s",
-               h->host, h->port, amqp_error_string2(rc));
-      local_amqp_drop(bs, false);
-      continue;
-    }
-    amqp_set_handshake_timeout(bs->conn, &tv);
-    amqp_set_rpc_timeout(bs->conn, &tv);
-    /*
-     * Ask to be told when the broker stops taking messages (memory or disk
-     * alarm); the library does not ask for this itself. Without it the
-     * messages would pile up in the socket and arrive when the alarm clears.
-     */
-    capability.key = amqp_cstring_bytes("connection.blocked");
-    capability.value.kind = AMQP_FIELD_KIND_BOOLEAN;
-    capability.value.value.boolean = 1;
-    property.key = amqp_cstring_bytes("capabilities");
-    property.value.kind = AMQP_FIELD_KIND_TABLE;
-    property.value.value.table.num_entries = 1;
-    property.value.value.table.entries = &capability;
-    properties.num_entries = 1;
-    properties.entries = &property;
-    reply = amqp_login_with_properties(bs->conn, h->vhost, 0, 131072, 0,
-                                       &properties, AMQP_SASL_METHOD_PLAIN,
-                                       h->user, h->pass);
-    if(reply.reply_type != AMQP_RESPONSE_NORMAL) {
-      local_amqp_reply_text(reply, text, sizeof(text));
-      snprintf(bs->reason, sizeof(bs->reason), "%s:%d: login failed: %s",
-               h->host, h->port, text);
-      local_amqp_drop(bs, false);
-      continue;
-    }
-    amqp_channel_open(bs->conn, AMQP_CHANNEL);
-    reply = amqp_get_rpc_reply(bs->conn);
-    if(reply.reply_type != AMQP_RESPONSE_NORMAL) {
-      local_amqp_reply_text(reply, text, sizeof(text));
-      snprintf(bs->reason, sizeof(bs->reason), "%s:%d: channel open failed: %s",
-               h->host, h->port, text);
-      local_amqp_drop(bs, false);
-      continue;
-    }
-    if(bs->pause_dropped > 0) {
-      elog(LOG, "amqp broker %d: connected again, " UINT64_FORMAT " message(s) were dropped while it was unavailable",
-           bs->broker_id, bs->pause_dropped);
-      bs->pause_dropped = 0;
-    }
-    return true;
+  /* the socket belongs to the connection and is freed with it */
+  sock = amqp_tcp_socket_new(bs->conn);
+  if(!sock) {
+    snprintf(bs->reason, sizeof(bs->reason), "out of memory");
+    local_amqp_drop(bs, false);
+    return false;
   }
-  return false;
+  rc = amqp_socket_open_noblock(sock, amqp_host, amqp_port, &tv);
+  if(rc != AMQP_STATUS_OK) {
+    snprintf(bs->reason, sizeof(bs->reason), "%s:%d: connect failed: %s",
+             amqp_host, amqp_port, amqp_error_string2(rc));
+    local_amqp_drop(bs, false);
+    return false;
+  }
+  amqp_set_handshake_timeout(bs->conn, &tv);
+  amqp_set_rpc_timeout(bs->conn, &tv);
+  /*
+   * Ask to be told when the broker stops taking messages (memory or disk
+   * alarm); the library does not ask for this itself. Without it the
+   * messages would pile up in the socket and arrive when the alarm clears.
+   */
+  capability.key = amqp_cstring_bytes("connection.blocked");
+  capability.value.kind = AMQP_FIELD_KIND_BOOLEAN;
+  capability.value.value.boolean = 1;
+  property.key = amqp_cstring_bytes("capabilities");
+  property.value.kind = AMQP_FIELD_KIND_TABLE;
+  property.value.value.table.num_entries = 1;
+  property.value.value.table.entries = &capability;
+  properties.num_entries = 1;
+  properties.entries = &property;
+  reply = amqp_login_with_properties(bs->conn, amqp_vhost, 0, 131072, 0,
+                                     &properties, AMQP_SASL_METHOD_PLAIN,
+                                     amqp_username, password);
+  if(reply.reply_type != AMQP_RESPONSE_NORMAL) {
+    local_amqp_reply_text(reply, text, sizeof(text));
+    snprintf(bs->reason, sizeof(bs->reason), "%s:%d: login failed: %s",
+             amqp_host, amqp_port, text);
+    local_amqp_drop(bs, false);
+    return false;
+  }
+  amqp_channel_open(bs->conn, AMQP_CHANNEL);
+  reply = amqp_get_rpc_reply(bs->conn);
+  if(reply.reply_type != AMQP_RESPONSE_NORMAL) {
+    local_amqp_reply_text(reply, text, sizeof(text));
+    snprintf(bs->reason, sizeof(bs->reason), "%s:%d: channel open failed: %s",
+             amqp_host, amqp_port, text);
+    local_amqp_drop(bs, false);
+    return false;
+  }
+  if(bs->pause_dropped > 0) {
+    elog(LOG, "amqp: connected again, " UINT64_FORMAT " message(s) were dropped while the broker was unavailable",
+         bs->pause_dropped);
+    bs->pause_dropped = 0;
+  }
+  return true;
 }
 
 /*
@@ -488,13 +480,14 @@ local_amqp_drain(struct brokerstate *bs) {
  */
 static bool
 local_amqp_ensure_ready(struct brokerstate *bs) {
+  bs->failed = false;
   if(bs->conn && !local_amqp_drain(bs)) {
     /*
      * The connection was lost or closed since we last used it; messages sent
      * after that moment are gone. That is worth a line in the log, and the
      * broker itself may be fine, so reconnect right away.
      */
-    elog(LOG, "amqp broker %d: %s; reconnecting", bs->broker_id, bs->reason);
+    elog(LOG, "amqp: %s; reconnecting", bs->reason);
     local_amqp_drop(bs, false);
   }
   if(!bs->conn && !local_amqp_connect(bs)) {
@@ -506,7 +499,6 @@ local_amqp_ensure_ready(struct brokerstate *bs) {
     snprintf(bs->reason, sizeof(bs->reason), "broker blocks publishers (memory or disk alarm)");
     local_amqp_pause(bs);
     bs->failed = true;
-    bs->usable = false;
     return false;
   }
 #ifdef TCP_USER_TIMEOUT
@@ -574,44 +566,50 @@ local_amqp_reset_buffer(void) {
 }
 
 /*
+ * A broker setting was changed since the connection was made: close it, the
+ * next attempt goes to the new broker at once.
+ */
+static void
+local_amqp_apply_config(struct brokerstate *bs) {
+  if(config_changed) {
+    local_amqp_drop(bs, true);
+    bs->paused = false;
+    config_changed = false;
+  }
+}
+
+/*
  * Send the messages of the committed transaction, in the order they were
  * published. Must not raise an error.
  */
 static void
 local_amqp_flush(void) {
-  struct brokerstate *bs;
-  int i;
+  struct brokerstate *bs = &the_broker;
+  instr_time start;
+  int sent = 0;
 
-  for(bs = HEAD_BS; bs; bs = bs->next) {
-    bs->checked = false;
-    bs->usable = false;
-    bs->failed = false;
-    bs->flush_dropped = 0;
+  local_amqp_apply_config(bs);
+  if(local_amqp_is_paused(bs)) {
+    /* already reported when the pause began */
+    bs->pause_dropped += nmsgs;
+    local_amqp_count_dropped(nmsgs);
+    return;
   }
-  bs = NULL;
-  for(i = 0; i < nmsgs; i++) {
-    struct pending *m = &msgs[i];
-    if(!bs || bs->broker_id != m->broker_id) bs = local_amqp_find_bs(m->broker_id);
-    if(!bs) continue;
-    if(!bs->checked) {
-      bs->checked = true;
-      bs->usable = !local_amqp_is_paused(bs) && local_amqp_ensure_ready(bs);
-      INSTR_TIME_SET_CURRENT(bs->send_start);
-    }
-    if(bs->usable && !local_amqp_send(bs, m, bs->send_start)) local_amqp_fail(bs);
-    if(!bs->usable) bs->flush_dropped++;
-  }
-  for(bs = HEAD_BS; bs; bs = bs->next) {
-    if(bs->conn && bs->checked) amqp_maybe_release_buffers(bs->conn);
-    if(bs->flush_dropped == 0) continue;
-    if(bs->failed) {
-      elog(WARNING, "amqp broker %d: %s; " UINT64_FORMAT " message(s) dropped, broker will not be tried for %d ms",
-           bs->broker_id, bs->reason, bs->flush_dropped, amqp_retry_pause);
-    } else {
-      /* inside the pause: already reported when it began */
-      bs->pause_dropped += bs->flush_dropped;
+  if(local_amqp_ensure_ready(bs)) {
+    INSTR_TIME_SET_CURRENT(start);
+    for(sent = 0; sent < nmsgs; sent++) {
+      if(!local_amqp_send(bs, &msgs[sent], start)) {
+        local_amqp_fail(bs);
+        break;
+      }
     }
   }
+  if(bs->conn) amqp_maybe_release_buffers(bs->conn);
+  local_amqp_count_sent(sent);
+  local_amqp_count_dropped(nmsgs - sent);
+  if(sent < nmsgs)
+    elog(WARNING, "amqp: %s; %d message(s) dropped, broker will not be tried for %d ms",
+         bs->reason, nmsgs - sent, amqp_retry_pause);
 }
 
 static void
@@ -622,8 +620,10 @@ amqp_xact_callback(XactEvent event, void *arg) {
       break;
     case XACT_EVENT_PREPARE:
       /* the transaction leaves this backend; its messages cannot follow it */
-      if(nmsgs > 0)
+      if(nmsgs > 0) {
         elog(WARNING, "amqp: %d message(s) dropped, PREPARE TRANSACTION is not supported", nmsgs);
+        local_amqp_count_dropped(nmsgs);
+      }
       break;
     case XACT_EVENT_ABORT:
     case XACT_EVENT_PARALLEL_COMMIT:
@@ -634,7 +634,6 @@ amqp_xact_callback(XactEvent event, void *arg) {
       return;
   }
   local_amqp_reset_buffer();
-  xact_serial++;
 }
 
 /*
@@ -701,8 +700,8 @@ local_amqp_arg(FunctionCallInfo fcinfo, int n, MemoryContext cxt, const char *df
 
 /*
  * Build a message from the arguments of publish/autonomous_publish
- * (broker_id, exchange, routing_key, message, delivery_mode, content_type,
- * reply_to, correlation_id). "props" is storage for the properties; m->props
+ * (exchange, routing_key, message, delivery_mode, content_type, reply_to,
+ * correlation_id). "props" is storage for the properties; m->props
  * points to it if any were given.
  */
 static void
@@ -710,14 +709,13 @@ local_amqp_message(FunctionCallInfo fcinfo, MemoryContext cxt, struct pending *m
                    amqp_basic_properties_t *props) {
   memset(m, 0, sizeof(*m));
   memset(props, 0, sizeof(*props));
-  m->broker_id = PG_GETARG_INT32(0);
-  m->exchange = local_amqp_arg(fcinfo, 1, cxt, "amq.direct");
-  m->routing_key = local_amqp_arg(fcinfo, 2, cxt, "");
-  m->body = local_amqp_arg(fcinfo, 3, cxt, "");
+  m->exchange = local_amqp_arg(fcinfo, 0, cxt, "amq.direct");
+  m->routing_key = local_amqp_arg(fcinfo, 1, cxt, "");
+  m->body = local_amqp_arg(fcinfo, 2, cxt, "");
   m->size = sizeof(*m) + m->exchange.len + m->routing_key.len + m->body.len;
 
-  if(!PG_ARGISNULL(4)) {
-    int mode = PG_GETARG_INT32(4);
+  if(!PG_ARGISNULL(3)) {
+    int mode = PG_GETARG_INT32(3);
     if(mode == 1 || mode == 2) {
       props->_flags |= AMQP_BASIC_DELIVERY_MODE_FLAG;
       props->delivery_mode = mode;
@@ -725,19 +723,19 @@ local_amqp_message(FunctionCallInfo fcinfo, MemoryContext cxt, struct pending *m
       elog(WARNING, "Ignored delivery_mode %d, value should be 1 or 2", mode);
     }
   }
-  if(!PG_ARGISNULL(5)) {
+  if(!PG_ARGISNULL(4)) {
     props->_flags |= AMQP_BASIC_CONTENT_TYPE_FLAG;
-    props->content_type = local_amqp_arg(fcinfo, 5, cxt, "");
+    props->content_type = local_amqp_arg(fcinfo, 4, cxt, "");
     m->size += props->content_type.len;
   }
-  if(!PG_ARGISNULL(6)) {
+  if(!PG_ARGISNULL(5)) {
     props->_flags |= AMQP_BASIC_REPLY_TO_FLAG;
-    props->reply_to = local_amqp_arg(fcinfo, 6, cxt, "");
+    props->reply_to = local_amqp_arg(fcinfo, 5, cxt, "");
     m->size += props->reply_to.len;
   }
-  if(!PG_ARGISNULL(7)) {
+  if(!PG_ARGISNULL(6)) {
     props->_flags |= AMQP_BASIC_CORRELATION_ID_FLAG;
-    props->correlation_id = local_amqp_arg(fcinfo, 7, cxt, "");
+    props->correlation_id = local_amqp_arg(fcinfo, 6, cxt, "");
     m->size += props->correlation_id.len;
   }
   if(props->_flags != 0) {
@@ -753,13 +751,10 @@ local_amqp_message(FunctionCallInfo fcinfo, MemoryContext cxt, struct pending *m
 PG_FUNCTION_INFO_V1(pg_amqp_publish);
 Datum
 pg_amqp_publish(PG_FUNCTION_ARGS) {
-  struct brokerstate *bs;
   struct pending m;
   amqp_basic_properties_t props;
 
-  if(PG_ARGISNULL(0)) PG_RETURN_BOOL(false);
-  bs = local_amqp_get_a_bs(PG_GETARG_INT32(0));
-  if(!local_amqp_load_hosts(bs)) PG_RETURN_BOOL(false);
+  if(!local_amqp_configured()) PG_RETURN_BOOL(false);
 
   if(msgbytes / 1024 >= (Size) amqp_buffer_limit) {
     if(!limit_warned) {
@@ -767,6 +762,7 @@ pg_amqp_publish(PG_FUNCTION_ARGS) {
            amqp_buffer_limit);
       limit_warned = true;
     }
+    local_amqp_count_dropped(1);
     PG_RETURN_BOOL(false);
   }
 
@@ -797,56 +793,55 @@ pg_amqp_publish(PG_FUNCTION_ARGS) {
 PG_FUNCTION_INFO_V1(pg_amqp_autonomous_publish);
 Datum
 pg_amqp_autonomous_publish(PG_FUNCTION_ARGS) {
-  struct brokerstate *bs;
+  struct brokerstate *bs = &the_broker;
   struct pending m;
   amqp_basic_properties_t props;
   instr_time start;
 
-  if(PG_ARGISNULL(0)) PG_RETURN_BOOL(false);
-  bs = local_amqp_get_a_bs(PG_GETARG_INT32(0));
-  if(!local_amqp_load_hosts(bs)) PG_RETURN_BOOL(false);
+  if(!local_amqp_configured()) PG_RETURN_BOOL(false);
+  local_amqp_apply_config(bs);
   if(local_amqp_is_paused(bs)) {
     bs->pause_dropped++;
+    local_amqp_count_dropped(1);
     PG_RETURN_BOOL(false);
   }
   local_amqp_message(fcinfo, NULL, &m, &props);
-  bs->failed = false;
   if(local_amqp_ensure_ready(bs)) {
     INSTR_TIME_SET_CURRENT(start);
     if(local_amqp_send(bs, &m, start)) {
       amqp_maybe_release_buffers(bs->conn);
+      local_amqp_count_sent(1);
       PG_RETURN_BOOL(true);
     }
     local_amqp_fail(bs);
   }
-  elog(WARNING, "amqp broker %d: %s; message dropped, broker will not be tried for %d ms",
-       bs->broker_id, bs->reason, amqp_retry_pause);
+  local_amqp_count_dropped(1);
+  elog(WARNING, "amqp: %s; message dropped, broker will not be tried for %d ms",
+       bs->reason, amqp_retry_pause);
   PG_RETURN_BOOL(false);
 }
 
 PG_FUNCTION_INFO_V1(pg_amqp_exchange_declare);
 Datum
 pg_amqp_exchange_declare(PG_FUNCTION_ARGS) {
-  struct brokerstate *bs;
+  struct brokerstate *bs = &the_broker;
   amqp_rpc_reply_t reply;
   amqp_bytes_t exchange_b, exchange_type_b;
   amqp_boolean_t passive, durable, auto_delete;
 
-  if(PG_ARGISNULL(0)) PG_RETURN_BOOL(false);
-  bs = local_amqp_get_a_bs(PG_GETARG_INT32(0));
-  if(!local_amqp_load_hosts(bs)) PG_RETURN_BOOL(false);
+  if(!local_amqp_configured()) PG_RETURN_BOOL(false);
+  local_amqp_apply_config(bs);
   if(local_amqp_is_paused(bs)) PG_RETURN_BOOL(false);
-  bs->failed = false;
   if(!local_amqp_ensure_ready(bs)) {
-    elog(WARNING, "amqp broker %d: %s; broker will not be tried for %d ms",
-         bs->broker_id, bs->reason, amqp_retry_pause);
+    elog(WARNING, "amqp: %s; broker will not be tried for %d ms",
+         bs->reason, amqp_retry_pause);
     PG_RETURN_BOOL(false);
   }
-  exchange_b = local_amqp_arg(fcinfo, 1, NULL, "");
-  exchange_type_b = local_amqp_arg(fcinfo, 2, NULL, "");
-  passive = !PG_ARGISNULL(3) && PG_GETARG_BOOL(3);
-  durable = !PG_ARGISNULL(4) && PG_GETARG_BOOL(4);
-  auto_delete = !PG_ARGISNULL(5) && PG_GETARG_BOOL(5);
+  exchange_b = local_amqp_arg(fcinfo, 0, NULL, "");
+  exchange_type_b = local_amqp_arg(fcinfo, 1, NULL, "");
+  passive = !PG_ARGISNULL(2) && PG_GETARG_BOOL(2);
+  durable = !PG_ARGISNULL(3) && PG_GETARG_BOOL(3);
+  auto_delete = !PG_ARGISNULL(4) && PG_GETARG_BOOL(4);
   amqp_exchange_declare(bs->conn, AMQP_CHANNEL, exchange_b, exchange_type_b,
                         passive, durable, auto_delete, 0 /* internal */,
                         amqp_empty_table);
@@ -856,7 +851,7 @@ pg_amqp_exchange_declare(PG_FUNCTION_ARGS) {
     PG_RETURN_BOOL(true);
   }
   local_amqp_reply_text(reply, bs->reason, sizeof(bs->reason));
-  elog(WARNING, "amqp exchange declare failed on broker %d: %s", bs->broker_id, bs->reason);
+  elog(WARNING, "amqp exchange declare failed: %s", bs->reason);
   if(reply.reply_type == AMQP_RESPONSE_SERVER_EXCEPTION) {
     /* the broker refused and closed the channel; it is fine itself, so no pause */
     local_amqp_drop(bs, true);
@@ -867,25 +862,110 @@ pg_amqp_exchange_declare(PG_FUNCTION_ARGS) {
 }
 
 /*
- * amqp.disconnect: close the connection, end the pause and forget the rows of
- * amqp.broker, so that the next message starts from scratch. Messages already
- * published in the current transaction stay in the buffer.
+ * amqp.disconnect: close the connection and end the pause, so that the next
+ * message starts from scratch. Messages already published in the current
+ * transaction stay in the buffer.
  */
 PG_FUNCTION_INFO_V1(pg_amqp_disconnect);
 Datum
 pg_amqp_disconnect(PG_FUNCTION_ARGS) {
-  if(!PG_ARGISNULL(0)) {
-    struct brokerstate *bs = local_amqp_find_bs(PG_GETARG_INT32(0));
-    if(bs) {
-      local_amqp_drop(bs, true);
-      bs->paused = false;
-      bs->loaded_serial = 0;
-    }
-  }
+  local_amqp_drop(&the_broker, true);
+  the_broker.paused = false;
   PG_RETURN_VOID();
 }
 
+/*
+ * amqp.stats(): the counters of the whole server since it started, or NULLs
+ * if the library is not in shared_preload_libraries.
+ */
+PG_FUNCTION_INFO_V1(pg_amqp_stats);
+Datum
+pg_amqp_stats(PG_FUNCTION_ARGS) {
+  TupleDesc desc;
+  Datum values[4];
+  bool nulls[4] = { true, true, true, true };
+
+  if(get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+    elog(ERROR, "amqp.stats: return type must be a row type");
+  if(stats) {
+    uint64 last = pg_atomic_read_u64(&stats->last_failure);
+    values[0] = Int64GetDatum((int64) pg_atomic_read_u64(&stats->sent));
+    values[1] = Int64GetDatum((int64) pg_atomic_read_u64(&stats->dropped));
+    values[2] = Int64GetDatum((int64) pg_atomic_read_u64(&stats->failures));
+    nulls[0] = nulls[1] = nulls[2] = false;
+    if(last != 0) {
+      values[3] = TimestampTzGetDatum((TimestampTz) last);
+      nulls[3] = false;
+    }
+  }
+  PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
+}
+
+static void
+amqp_shmem_request(void) {
+  if(prev_shmem_request_hook) prev_shmem_request_hook();
+  RequestAddinShmemSpace(MAXALIGN(sizeof(struct amqp_stats)));
+}
+
+static void
+amqp_shmem_startup(void) {
+  bool found;
+  if(prev_shmem_startup_hook) prev_shmem_startup_hook();
+  LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+  stats = ShmemInitStruct("pg_amqp stats", sizeof(struct amqp_stats), &found);
+  if(!found) {
+    pg_atomic_init_u64(&stats->sent, 0);
+    pg_atomic_init_u64(&stats->dropped, 0);
+    pg_atomic_init_u64(&stats->failures, 0);
+    pg_atomic_init_u64(&stats->last_failure, 0);
+  }
+  LWLockRelease(AddinShmemInitLock);
+}
+
+static void
+amqp_assign_string(const char *newval, void *extra) {
+  config_changed = true;
+  nohost_warned = false;
+}
+
+static void
+amqp_assign_int(int newval, void *extra) {
+  config_changed = true;
+}
+
 void _PG_init(void) {
+  /*
+   * The broker. PGC_SUSET: postgresql.conf, ALTER SYSTEM, ALTER DATABASE/ROLE
+   * ... SET by a superuser; an ordinary user cannot point the messages
+   * elsewhere. The password settings are hidden from ordinary users.
+   */
+  DefineCustomStringVariable("amqp.host",
+                             "Host name or address of the AMQP broker.",
+                             "Empty: no broker, messages are dropped.",
+                             &amqp_host, "", PGC_SUSET, 0,
+                             NULL, amqp_assign_string, NULL);
+  DefineCustomIntVariable("amqp.port",
+                          "TCP port of the AMQP broker.",
+                          NULL, &amqp_port, 5672, 1, 65535, PGC_SUSET, 0,
+                          NULL, amqp_assign_int, NULL);
+  DefineCustomStringVariable("amqp.vhost",
+                             "Virtual host on the AMQP broker.",
+                             NULL, &amqp_vhost, "/", PGC_SUSET, 0,
+                             NULL, amqp_assign_string, NULL);
+  DefineCustomStringVariable("amqp.username",
+                             "User name on the AMQP broker.",
+                             NULL, &amqp_username, "guest", PGC_SUSET, 0,
+                             NULL, amqp_assign_string, NULL);
+  DefineCustomStringVariable("amqp.password_file",
+                             "File whose first line is the password on the AMQP broker.",
+                             "Read at every connect. Takes precedence over amqp.password.",
+                             &amqp_password_file, "", PGC_SUSET, GUC_SUPERUSER_ONLY,
+                             NULL, amqp_assign_string, NULL);
+  DefineCustomStringVariable("amqp.password",
+                             "Password on the AMQP broker, for setups without amqp.password_file.",
+                             NULL, &amqp_password, "guest", PGC_SUSET,
+                             GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL,
+                             NULL, amqp_assign_string, NULL);
   DefineCustomIntVariable("amqp.connect_timeout",
                           "Longest wait for each step of connecting to the broker (TCP connect, login, channel open).",
                           NULL, &amqp_connect_timeout, 1000, 1, 600000,
@@ -908,6 +988,14 @@ void _PG_init(void) {
 #if PG_VERSION_NUM >= 150000
   MarkGUCPrefixReserved("amqp");
 #endif
+
+  /* shared memory can be asked for only while the server is starting */
+  if(process_shared_preload_libraries_in_progress) {
+    prev_shmem_request_hook = shmem_request_hook;
+    shmem_request_hook = amqp_shmem_request;
+    prev_shmem_startup_hook = shmem_startup_hook;
+    shmem_startup_hook = amqp_shmem_startup;
+  }
 
   msgcxt = AllocSetContextCreate(TopMemoryContext, "pg_amqp messages",
                                  ALLOCSET_DEFAULT_SIZES);

@@ -4,3 +4,6 @@ ignore/*
 .deps/*
 *.o
 *.so
+*.bc
+pg_amqp.so
+sql/amqp--*.sql
