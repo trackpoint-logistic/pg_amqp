@@ -87,6 +87,29 @@ A process starts and connects to PostgreSQL and runs:
 
     SELECT amqp.publish(broker_id, 'amqp.direct', 'foo', 'message');
 
+`amqp.publish` does not talk to the broker when it is called. The message is
+kept in memory and written to the broker after the PostgreSQL transaction has
+committed; a rollback, or a rollback to a savepoint set before the call,
+discards it. Nothing is awaited from the broker, so `true` only means that the
+message was accepted for sending. **Messages can be lost**: if the broker is
+down, hung, or does not take the data in time, the messages of the transaction
+are dropped with a `WARNING` and the transaction itself is not affected.
+
+`amqp.autonomous_publish` writes the message immediately, inside the
+transaction, whatever happens to the transaction later.
+
+Settings
+--------
+
+    amqp.connect_timeout = 1s    # longest wait for each step of connecting (TCP connect, login, channel open)
+    amqp.send_timeout    = 1s    # longest time spent writing the messages of one transaction
+    amqp.retry_pause     = 5s    # after a failure the broker is not tried again for this long
+    amqp.buffer_limit    = 64MB  # most memory one transaction may use for unsent messages
+
+Messages published while the broker is not being tried, or beyond
+`amqp.buffer_limit`, are dropped. `PREPARE TRANSACTION` drops the messages of
+the transaction.
+
 Upon process termination, all broker connections will be torn down.
 If there is a need to disconnect from a specific broker, one can call:
 

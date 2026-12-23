@@ -1,0 +1,13 @@
+# В сборку образа уходят только Makefile, amqp.control, src/, sql/, updates/ и doc/.
+*
+!Makefile
+!amqp.control
+!src/
+!sql/
+!updates/
+!doc/
+# Результаты локальной сборки
+**/*.o
+**/*.so
+**/*.bc
+sql/amqp--*.sql

@@ -1,3 +1,14 @@
+0.4.3
+-- amqp.publish keeps messages in memory and writes them to the broker after the PostgreSQL commit. No network in the transaction, no AMQP transactions, nothing awaited from the broker. A message that cannot be written in time is dropped with a WARNING.
+-- Rollback to a savepoint (and a plpgsql block that ends in its EXCEPTION clause) discards the messages published inside it.
+-- After a failure the broker is not tried again for amqp.retry_pause. New settings: amqp.connect_timeout, amqp.send_timeout, amqp.retry_pause, amqp.buffer_limit.
+-- The broker closing the channel or the connection, and the broker blocking publishers (memory or disk alarm), are noticed before the next send.
+-- Connections are closed with connection.close when the backend exits.
+-- Functions are now VOLATILE instead of IMMUTABLE: they send to the broker, and the planner may evaluate an immutable call at plan time or skip it.
+-- Replaced the bundled librabbitmq (AMQP 0-8, refused by current RabbitMQ and aborting the backend) with rabbitmq-c 0.18.2. TLS is not built.
+-- Builds on PostgreSQL 18. Fixed broker state being wiped on disconnect and a connection leak when failing over to the next host.
+
+
 0.4.2
 --  Sets the maximum channels for a connection to that of the server which has been changed from 0 to 2047 in recent version of rabbitmq
 0.4.1

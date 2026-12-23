@@ -10,17 +10,18 @@ CREATE FUNCTION @extschema@.autonomous_publish(
 )
 
 RETURNS boolean AS 'pg_amqp.so', 'pg_amqp_autonomous_publish'
-LANGUAGE C IMMUTABLE;
+LANGUAGE C VOLATILE;
 
 COMMENT ON FUNCTION @extschema@.autonomous_publish(integer, varchar, varchar, varchar, integer, varchar, varchar, varchar) IS
-'Works as amqp.publish does, but the message is published immediately irrespective of the
-current transaction state.  PostgreSQL commit and rollback at a later point will have no
-effect on this message being sent to AMQP.';
+'Works as amqp.publish does, but the message is written to the broker immediately,
+inside the transaction, irrespective of the current transaction state.  PostgreSQL commit
+and rollback at a later point will have no effect on this message being sent to AMQP.
+Returns false if the message could not be written.';
 
 
 CREATE FUNCTION amqp.disconnect(broker_id integer)
 RETURNS void AS 'pg_amqp.so', 'pg_amqp_disconnect'
-LANGUAGE C IMMUTABLE STRICT;
+LANGUAGE C VOLATILE STRICT;
 
 COMMENT ON FUNCTION amqp.disconnect(integer) IS
 'Explicitly disconnect the specified (broker_id) if it is current connected. Broker
@@ -39,7 +40,7 @@ CREATE FUNCTION amqp.exchange_declare(
     , auto_delete boolean DEFAULT false
 )
 RETURNS boolean AS 'pg_amqp.so', 'pg_amqp_exchange_declare'
-LANGUAGE C IMMUTABLE;
+LANGUAGE C VOLATILE;
 
 COMMENT ON FUNCTION amqp.exchange_declare(integer, varchar, varchar, boolean, boolean, boolean) IS
 'Declares a exchange (broker_id, exchange_name, exchange_type, passive, durable, auto_delete)
@@ -58,15 +59,17 @@ CREATE FUNCTION @extschema@.publish(
     , correlation_id varchar default null
 )
 RETURNS boolean AS 'pg_amqp.so', 'pg_amqp_publish'
-LANGUAGE C IMMUTABLE;
+LANGUAGE C VOLATILE;
 
 COMMENT ON FUNCTION @extschema@.publish(integer, varchar, varchar, varchar, integer, varchar, varchar, varchar) IS
-'Publishes a message (broker_id, exchange, routing_key, message). 
-The message will only be published if the containing PostgreSQL transaction successfully commits.  
-Under certain circumstances, the AMQP commit might fail.  In this case, a WARNING is emitted. 
-The last four parameters are optional and set the following message properties: 
+'Publishes a message (broker_id, exchange, routing_key, message).
+The message is kept in memory and written to the broker after the PostgreSQL transaction
+has committed. A rolled back transaction, or a rollback to a savepoint set before the call,
+discards it. The last four parameters are optional and set the following message properties:
 delivery_mode (either 1 or 2), content_type, reply_to and correlation_id.
 
-Publish returns a boolean indicating if the publish command was successful.  Note that as
-AMQP publish is asynchronous, you may find out later it was unsuccessful.';
+Returns true if the message was accepted for sending. This says nothing about delivery:
+nothing is awaited from the broker, and a message that cannot be written within
+amqp.send_timeout, or while the broker is not being tried (amqp.retry_pause), is dropped
+with a WARNING.';
 

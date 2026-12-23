@@ -1,17 +1,21 @@
-#include <stdlib.h>
-#include <stdio.h>
-#include <string.h>
-#include <stdint.h>
-#include <sys/types.h>
-#include <errno.h>
+// Copyright 2007 - 2021, Alan Antonuk and the rabbitmq-c contributors.
+// SPDX-License-Identifier: mit
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
+#include "amqp_private.h"
 #include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
 
-#include "amqp.h"
-#include "amqp_config.h"
+char const *amqp_version(void) { return AMQP_VERSION_STRING; }
 
-char const *amqp_version(void) {
-  return VERSION; /* defined in config.h */
-}
+uint32_t amqp_version_number(void) { return AMQP_VERSION; }
 
 void init_amqp_pool(amqp_pool_t *pool, size_t pagesize) {
   pool->pagesize = pagesize ? pagesize : 4096;
@@ -30,10 +34,10 @@ void init_amqp_pool(amqp_pool_t *pool, size_t pagesize) {
 static void empty_blocklist(amqp_pool_blocklist_t *x) {
   int i;
 
-  for (i = 0; i < x->num_blocks; i++) {
-    free(x->blocklist[i]);
-  }
   if (x->blocklist != NULL) {
+    for (i = 0; i < x->num_blocks; i++) {
+      free(x->blocklist[i]);
+    }
     free(x->blocklist);
   }
   x->num_blocks = 0;
@@ -52,25 +56,26 @@ void empty_amqp_pool(amqp_pool_t *pool) {
   empty_blocklist(&pool->pages);
 }
 
+/* Returns 1 on success, 0 on failure */
 static int record_pool_block(amqp_pool_blocklist_t *x, void *block) {
   size_t blocklistlength = sizeof(void *) * (x->num_blocks + 1);
 
   if (x->blocklist == NULL) {
     x->blocklist = malloc(blocklistlength);
     if (x->blocklist == NULL) {
-      return -ENOMEM;
+      return 0;
     }
   } else {
     void *newbl = realloc(x->blocklist, blocklistlength);
     if (newbl == NULL) {
-      return -ENOMEM;
+      return 0;
     }
     x->blocklist = newbl;
   }
 
   x->blocklist[x->num_blocks] = block;
   x->num_blocks++;
-  return 0;
+  return 1;
 }
 
 void *amqp_pool_alloc(amqp_pool_t *pool, size_t amount) {
@@ -85,7 +90,8 @@ void *amqp_pool_alloc(amqp_pool_t *pool, size_t amount) {
     if (result == NULL) {
       return NULL;
     }
-    if (record_pool_block(&pool->large_blocks, result) != 0) {
+    if (!record_pool_block(&pool->large_blocks, result)) {
+      free(result);
       return NULL;
     }
     return result;
@@ -106,7 +112,7 @@ void *amqp_pool_alloc(amqp_pool_t *pool, size_t amount) {
     if (pool->alloc_block == NULL) {
       return NULL;
     }
-    if (record_pool_block(&pool->pages, pool->alloc_block) != 0) {
+    if (!record_pool_block(&pool->pages, pool->alloc_block)) {
       return NULL;
     }
     pool->next_page = pool->pages.num_blocks;
@@ -120,7 +126,8 @@ void *amqp_pool_alloc(amqp_pool_t *pool, size_t amount) {
   return pool->alloc_block;
 }
 
-void amqp_pool_alloc_bytes(amqp_pool_t *pool, size_t amount, amqp_bytes_t *output) {
+void amqp_pool_alloc_bytes(amqp_pool_t *pool, size_t amount,
+                           amqp_bytes_t *output) {
   output->len = amount;
   output->bytes = amqp_pool_alloc(pool, amount);
 }
@@ -128,7 +135,7 @@ void amqp_pool_alloc_bytes(amqp_pool_t *pool, size_t amount, amqp_bytes_t *outpu
 amqp_bytes_t amqp_cstring_bytes(char const *cstr) {
   amqp_bytes_t result;
   result.len = strlen(cstr);
-  result.bytes = (void *) cstr;
+  result.bytes = (void *)cstr;
   return result;
 }
 
@@ -140,4 +147,64 @@ amqp_bytes_t amqp_bytes_malloc_dup(amqp_bytes_t src) {
     memcpy(result.bytes, src.bytes, src.len);
   }
   return result;
+}
+
+amqp_bytes_t amqp_bytes_malloc(size_t amount) {
+  amqp_bytes_t result;
+  result.len = amount;
+  result.bytes = malloc(amount); /* will return NULL if it fails */
+  return result;
+}
+
+void amqp_bytes_free(amqp_bytes_t bytes) { free(bytes.bytes); }
+
+amqp_pool_t *amqp_get_or_create_channel_pool(amqp_connection_state_t state,
+                                             amqp_channel_t channel) {
+  amqp_pool_table_entry_t *entry;
+  size_t index = channel % POOL_TABLE_SIZE;
+
+  entry = state->pool_table[index];
+
+  for (; NULL != entry; entry = entry->next) {
+    if (channel == entry->channel) {
+      return &entry->pool;
+    }
+  }
+
+  entry = malloc(sizeof(amqp_pool_table_entry_t));
+  if (NULL == entry) {
+    return NULL;
+  }
+
+  entry->channel = channel;
+  entry->next = state->pool_table[index];
+  state->pool_table[index] = entry;
+
+  init_amqp_pool(&entry->pool, state->frame_max);
+
+  return &entry->pool;
+}
+
+amqp_pool_t *amqp_get_channel_pool(amqp_connection_state_t state,
+                                   amqp_channel_t channel) {
+  amqp_pool_table_entry_t *entry;
+  size_t index = channel % POOL_TABLE_SIZE;
+
+  entry = state->pool_table[index];
+
+  for (; NULL != entry; entry = entry->next) {
+    if (channel == entry->channel) {
+      return &entry->pool;
+    }
+  }
+
+  return NULL;
+}
+
+int amqp_bytes_equal(amqp_bytes_t r, amqp_bytes_t l) {
+  if (r.len == l.len &&
+      (r.bytes == l.bytes || 0 == memcmp(r.bytes, l.bytes, r.len))) {
+    return 1;
+  }
+  return 0;
 }

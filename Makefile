@@ -10,10 +10,13 @@ DOCS         = $(wildcard doc/*.*)
 #REGRESS      = $(patsubst test/sql/%.sql,%,$(TESTS))
 #REGRESS_OPTS = --inputdir=test
 MODULE_big   = $(patsubst src/%.c,%,$(wildcard src/*.c))
-OBJS         = src/pg_amqp.o \
-	src/librabbitmq/amqp_api.o src/librabbitmq/amqp_connection.o src/librabbitmq/amqp_debug.o \
-	src/librabbitmq/amqp_framing.o src/librabbitmq/amqp_mem.o src/librabbitmq/amqp_socket.o \
-	src/librabbitmq/amqp_table.o
+# rabbitmq-c is compiled into the module from src/librabbitmq (see its README.md).
+RMQ_OBJS     = src/librabbitmq/amqp_api.o src/librabbitmq/amqp_connection.o \
+	src/librabbitmq/amqp_consumer.o src/librabbitmq/amqp_framing.o src/librabbitmq/amqp_mem.o \
+	src/librabbitmq/amqp_socket.o src/librabbitmq/amqp_table.o src/librabbitmq/amqp_tcp_socket.o \
+	src/librabbitmq/amqp_time.o src/librabbitmq/amqp_url.o
+OBJS         = src/pg_amqp.o $(RMQ_OBJS)
+PG_CPPFLAGS  = -Isrc/librabbitmq/include -DHAVE_CONFIG_H
 
 
 all: sql/$(EXTENSION)--$(EXTVERSION).sql
