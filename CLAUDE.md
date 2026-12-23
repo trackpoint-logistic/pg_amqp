@@ -24,7 +24,7 @@ Tests (all in Docker, the stand is rebuilt from scratch each time; shared helper
     bash test/check.sh    # 60 checks: commit/rollback/savepoints, settings, frozen/stopped/blocking broker, update from 0.4.2; ~2 min
     bash test/load.sh     # 50 sessions through a trigger, broker with the cluster's limits, restarted and frozen under load; ~3 min
     KEEP=1 bash test/check.sh   # leave the containers (pg-amqp-test, pg-amqp-test-rabbit) for a look around
-    python3 test/tcp_user_timeout.py   # kernel probe behind amqp.send_timeout, runs anywhere
+    python3 test/tcp_user_timeout.py   # kernel probe behind amqp.send_timeout, runs anywhere (passed on the cluster node, kernel 6.18.58-talos, on 2026-12-23)
 
 Run both scripts before calling a change to `src/pg_amqp.c` done. There is no single-test switch: `check.sh` is one sequence of `section`s sharing sessions; to iterate on one, keep the stand (`KEEP=1`) and paste that section's `s '...'` calls into a shell that has sourced `test/lib.sh` after `session_open`. In the scripts `docker pause` freezes the broker and `rabbitmqctl set_vm_memory_high_watermark absolute 1MB` raises the memory alarm. Message bodies are words like `m:name` so that `payloads` can grep them out of `rabbitmqadmin`'s table.
 
